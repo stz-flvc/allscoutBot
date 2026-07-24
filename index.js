@@ -87,27 +87,34 @@ app.listen(config.port, () => {
 });
 
 validateConfig();
-log('info', 'bot_started', {
-  pollIntervalSeconds: config.pollIntervalSeconds,
-  retryIntervalSeconds: config.retryIntervalSeconds,
-  maxRetryWindowMinutes: config.maxRetryWindowMinutes,
-  minLiquidityUsd: config.minLiquidityUsd,
-  dbPath: config.dbPath
-});
 
-runPollPass().catch((error) => logError('initial_poll_failed', error));
-runRetryPass().catch((error) => logError('initial_retry_failed', error));
+main().catch((error) => logError('startup_failed', error));
 
-setInterval(() => {
-  runPollPass().catch((error) => logError('poll_pass_failed', error));
-}, config.pollIntervalSeconds * 1000);
+async function main() {
+  await validateTelegramConfig();
 
-setInterval(() => {
-  runRetryPass().catch((error) => logError('retry_pass_failed', error));
-}, config.retryIntervalSeconds * 1000);
+  log('info', 'bot_started', {
+    pollIntervalSeconds: config.pollIntervalSeconds,
+    retryIntervalSeconds: config.retryIntervalSeconds,
+    maxRetryWindowMinutes: config.maxRetryWindowMinutes,
+    minLiquidityUsd: config.minLiquidityUsd,
+    dbPath: config.dbPath
+  });
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+  await runPollPass().catch((error) => logError('initial_poll_failed', error));
+  await runRetryPass().catch((error) => logError('initial_retry_failed', error));
+
+  setInterval(() => {
+    runPollPass().catch((error) => logError('poll_pass_failed', error));
+  }, config.pollIntervalSeconds * 1000);
+
+  setInterval(() => {
+    runRetryPass().catch((error) => logError('retry_pass_failed', error));
+  }, config.retryIntervalSeconds * 1000);
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
 
 async function runPollPass() {
   if (isPolling) return;
@@ -350,25 +357,11 @@ function passesLiquidityFilter(pair) {
 
 async function sendTokenAlert(profile, pair, firstSeenAt) {
   const message = formatTelegramMessage(profile, pair, firstSeenAt);
-  const response = await fetch(
-    `https://api.telegram.org/bot${config.telegramBotToken}/sendMessage`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        chat_id: config.telegramChatId,
-        text: message,
-        disable_web_page_preview: false
-      })
-    }
-  );
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Telegram ${response.status} ${response.statusText}: ${text.slice(0, 250)}`);
-  }
+  await fetchTelegram('sendMessage', {
+    chat_id: config.telegramChatId,
+    text: message,
+    disable_web_page_preview: false
+  });
 }
 
 function formatTelegramMessage(profile, pair, firstSeenAt) {
@@ -393,6 +386,28 @@ function formatTelegramMessage(profile, pair, firstSeenAt) {
   return lines.join('\n');
 }
 
+async function validateTelegramConfig() {
+  const botInfo = await fetchTelegram('getMe');
+  log('info', 'telegram_bot_verified', {
+    botUsername: botInfo.username,
+    botId: botInfo.id
+  });
+
+  const chatInfo = await fetchTelegram('getChat', { chat_id: config.telegramChatId });
+  if (chatInfo.is_bot) {
+    throw new Error(
+      `TELEGRAM_CHAT_ID points to a bot (id=${chatInfo.id}). ` +
+      'Use a chat id for a user or group instead of a bot.'
+    );
+  }
+
+  log('info', 'telegram_chat_verified', {
+    chatId: chatInfo.id,
+    chatType: chatInfo.type,
+    chatTitle: chatInfo.title || null
+  });
+}
+
 function validateConfig() {
   const missing = [];
   if (!config.telegramBotToken) missing.push('TELEGRAM_BOT_TOKEN');
@@ -400,6 +415,31 @@ function validateConfig() {
   if (missing.length > 0) {
     throw new Error(`Missing required env vars: ${missing.join(', ')}`);
   }
+}
+
+async function fetchTelegram(method, payload = {}) {
+  const response = await fetch(`https://api.telegram.org/bot${config.telegramBotToken}/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || (data && data.ok === false)) {
+    const description = data?.description || text || response.statusText;
+    throw new Error(`Telegram ${response.status} ${response.statusText}: ${description}`);
+  }
+
+  return data?.result ?? null;
 }
 
 function readNumberEnv(name, fallback) {
